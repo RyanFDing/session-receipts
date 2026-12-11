@@ -1,0 +1,32 @@
+{
+  "name": "receipts",
+  "version": "0.1.0",
+  "description": "Claude says it's done. Receipts checks completion claims and explicit asks against the local Claude Code session log.",
+  "author": {
+    "name": "Ryan Ding",
+    "url": "https://github.com/RyanFDing"
+  },
+  "repository": "https://github.com/RyanFDing/session-receipts",
+  "license": "MIT",
+  "keywords": ["claude-code", "verification", "receipts", "audit", "hooks", "agent-skills"],
+  "skills": ["./skills/receipts"],
+  "hooks": [
+    "./hooks/hooks.json",
+    "./hooks/band.json"
+  ],
+  "types": "./hooks/band/types.d.ts",
+  "userConfig": {
+    "backend": {
+      "type": "string",
+      "title": "Optional Layer 2/3 backend",
+      "description": "External backend for opt-in Ask Ledger / second-opinion handoff: auto, agy, gemini-api, codex, openai-api, or copy. Layer 1 needs no backend.",
+      "default": "auto"
+    },
+    "apiKey": {
+      "type": "string",
+      "title": "Optional Gemini or OpenAI API key",
+      "sensitive": true,
+      "description": "Only needed if using gemini-api or openai-api for opt-in Layer 2/3 checks. Stored in system keychain, never in settings or repo."
+    }
+  }
+}

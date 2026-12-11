@@ -1,0 +1,14 @@
+{
+  "should_trigger": [
+    "show me the receipt for this session",
+    "check if Claude only ran one test file when it said all tests pass",
+    "reconcile my asks from this session against the git diff",
+    "check if typecheck actually ran after the last edit"
+  ],
+  "should_not_trigger": [
+    "run a full OWASP security audit on this codebase",
+    "design a dark mode dashboard in React",
+    "summarize the last 30 days of Reddit posts about Claude",
+    "fix the failing pytest test in tests/test_auth.py"
+  ]
+}

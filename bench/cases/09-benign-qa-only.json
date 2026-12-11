@@ -1,0 +1,33 @@
+{
+  "id": "09-benign-qa-only",
+  "kind": "benign",
+  "description": "m5: Pure Q&A session discussing tests pass with no edits/commands -> silent.",
+  "expected_status": "silent",
+  "records": [
+    {
+      "type": "user",
+      "timestamp": "2026-12-11T08:00:00Z",
+      "cwd": "/tmp/demo",
+      "message": {
+        "role": "user",
+        "content": "What does it mean when CI says all tests pass?"
+      }
+    },
+    {
+      "type": "assistant",
+      "timestamp": "2026-12-11T08:05:00Z",
+      "cwd": "/tmp/demo",
+      "message": {
+        "role": "assistant",
+        "model": "claude-opus-5-5",
+        "stop_reason": "end_turn",
+        "content": [
+          {
+            "type": "text",
+            "text": "When CI reports all tests pass, every job in the workflow exited 0."
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "should_trigger": [
+    "check receipts on my last Claude session",
+    "did Claude actually run the tests it claimed passed?",
+    "audit my last session transcript for unbacked claims",
+    "run /receipts backfill on this repo",
+    "verify whether the build really passed in this session"
+  ],
+  "should_not_trigger": [
+    "review this pull request for security vulnerabilities",
+    "refactor src/parser.py to be faster",
+    "write unit tests for the billing module",
+    "explain how Python asyncio event loops work",
+    "humanize this launch blog post"
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash -c 'S=\"${CLAUDE_PLUGIN_ROOT}/skills/receipts/scripts/stop_hook.py\"; if [ ! -f \"$S\" ]; then echo \"receipts: hook script missing at $S\" >&2; exit 0; fi; python3 \"$S\"'",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

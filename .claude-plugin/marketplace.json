@@ -1,0 +1,14 @@
+{
+  "name": "session-receipts",
+  "owner": {
+    "name": "Ryan Ding",
+    "url": "https://github.com/RyanFDing"
+  },
+  "plugins": [
+    {
+      "name": "receipts",
+      "source": "./",
+      "description": "Reconcile Claude's completion claims and explicit asks against the local session JSONL log."
+    }
+  ]
+}
