@@ -1,19 +1,14 @@
 #!/usr/bin/env python3
-"""state.py — Local dismissal, precision tracking, self-muting, and repo allowlist state.
+"""state.py — Idempotent local dismissal, precision tracking, self-muting, and repo settings (v0.2.0).
 
-Implements Psychologist M2, M3, M8, m2:
-- `contradicted` (RC-01) can NEVER auto-mute.
-- Non-contradicted rules auto-mute to Details-only if marked `flag_wrong` >= 2 times in last 20 firings, naming `/receipts unmute <rule>`.
-- 3× `ran_it_myself` on `unbacked` in one repo triggers a one-time repo-scoped hide prompt.
-- Tracks `ignored` separately from `flag_wrong` (M8).
-- Track record wording: `you marked X of Y flags wrong` (hidden until Y >= 10, m2).
+P0-3: Outcomes are deduplicated by `(session_id, claim_event_id, rule_id)` so resume/compaction hook re-fires
+never double-count flags.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
-import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -29,9 +24,10 @@ def state_path() -> Path:
 
 def default_state() -> Dict[str, Any]:
     return {
-        "version": 1,
-        "rules": {},           # rule_id -> {"history": [{"ts", "outcome": "acted|ignored|ran_it_myself|not_relevant|flag_wrong"}], "muted": bool}
-        "repos": {},           # repo_root -> {"ran_myself_unbacked": int, "hide_unbacked": bool, "allowlist": [cmd], "always_send": [dest]}
+        "version": 2,
+        "rules": {},
+        "repos": {},
+        "seen_keys": [],
         "seen_first_flag": False,
     }
 
@@ -61,16 +57,25 @@ def record_outcome(
     rule_id: str,
     outcome: str,
     repo: str = "",
+    session_id: str = "",
+    event_id: str = "",
     path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Record a flag outcome ('acted', 'ignored', 'ran_it_myself', 'not_relevant', 'flag_wrong')."""
     st = load_state(path)
+    dedupe_key = f"{session_id}|{event_id}|{rule_id}|{outcome}" if (session_id or event_id) else ""
+    if dedupe_key:
+        seen = st.setdefault("seen_keys", [])
+        if dedupe_key in seen:
+            r = st["rules"].get(rule_id, {})
+            return {"muted": bool(r.get("muted")), "notice": None, "offer_hide_unbacked": False, "deduped": True}
+        seen.append(dedupe_key)
+        st["seen_keys"] = seen[-400:]
+
     r = st["rules"].setdefault(rule_id, {"history": [], "muted": False})
     r["history"].append({"ts": int(time.time()), "outcome": outcome})
     r["history"] = r["history"][-50:]
 
     notice: Optional[str] = None
-    # Self-muting: >= 2 flag_wrong in last 20 firings, NEVER for contradicted (M3)
     if rule_id not in NEVER_AUTO_MUTE and not r.get("muted"):
         recent = r["history"][-20:]
         wrong_count = sum(1 for x in recent if x.get("outcome") == "flag_wrong")
@@ -86,7 +91,7 @@ def record_outcome(
             offer_hide_unbacked = True
 
     save_state(st, path)
-    return {"muted": bool(r.get("muted")), "notice": notice, "offer_hide_unbacked": offer_hide_unbacked}
+    return {"muted": bool(r.get("muted")), "notice": notice, "offer_hide_unbacked": offer_hide_unbacked, "deduped": False}
 
 
 def unmute_rule(rule_id: str, path: Optional[Path] = None) -> bool:
@@ -111,7 +116,6 @@ def is_muted(rule_id: str, repo: str = "", path: Optional[Path] = None) -> bool:
 
 
 def track_record_line(path: Optional[Path] = None) -> Optional[str]:
-    """Return `you marked X of Y flags wrong`, hidden until Y >= 10 (Psychologist m2)."""
     st = load_state(path)
     total = 0
     wrong = 0
@@ -128,13 +132,15 @@ def track_record_line(path: Optional[Path] = None) -> Optional[str]:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="Manage local Receipts state, mutes, and repo settings.")
+    ap = argparse.ArgumentParser(description="Manage idempotent local Receipts state, mutes, and repo settings.")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_rec = sub.add_parser("record")
     p_rec.add_argument("rule_id")
     p_rec.add_argument("outcome", choices=["acted", "copied", "ignored", "ran_it_myself", "not_relevant", "flag_wrong"])
     p_rec.add_argument("--repo", default="")
+    p_rec.add_argument("--session", default="")
+    p_rec.add_argument("--event", default="")
 
     p_un = sub.add_parser("unmute")
     p_un.add_argument("rule_id")
@@ -147,7 +153,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     args = ap.parse_args(argv)
     if args.cmd == "record":
-        print(json.dumps(record_outcome(args.rule_id, args.outcome, repo=args.repo)))
+        print(json.dumps(record_outcome(args.rule_id, args.outcome, repo=args.repo, session_id=args.session, event_id=args.event)))
     elif args.cmd == "unmute":
         ok = unmute_rule(args.rule_id)
         print(f"unmuted {args.rule_id}" if ok else f"{args.rule_id} was not muted")

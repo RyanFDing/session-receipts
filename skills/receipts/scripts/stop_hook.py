@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""stop_hook.py — Opt-in plain-text Stop hook fallback for Receipts.
+"""stop_hook.py — Opt-in plain-text Stop hook fallback for Receipts (v0.2.0).
 
-Implements Psychologist m5 + taste-skill fail-open pattern:
-- Never exits 2 (never feeds back into Claude's context or creates a loop).
+- Waits up to 1.5s for async `transcript_path` flush (P0-1).
+- Never exits 2 (never loops into Claude's context).
 - Always exits 0 and prints at most ONE self-contained line for the user when actionable.
-- Silent on pure Q&A / no checkable claims.
 """
 from __future__ import annotations
 
@@ -30,7 +29,6 @@ def main() -> int:
     except Exception:
         payload = {}
 
-    # Guard against recursive hook invocation
     if payload.get("stop_hook_active"):
         return 0
 
@@ -44,7 +42,7 @@ def main() -> int:
             return 0
         session_path = found[0]
 
-    res = check_session_file(session_path)
+    res = check_session_file(session_path, wait_lag_s=1.5)
     st = load_state()
     first_live = not st.get("seen_first_flag", False)
     row = format_compact_row(res, repo=str(cwd), first_live=first_live and bool(res.get("findings")))
@@ -53,7 +51,6 @@ def main() -> int:
         if first_live and res.get("findings"):
             st["seen_first_flag"] = True
             save_state(st)
-        # Emit via Claude Code systemMessage for user visibility without blocking (exit 0)
         print(json.dumps({"continue": True, "systemMessage": row}))
     return 0
 

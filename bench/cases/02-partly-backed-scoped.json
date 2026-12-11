@@ -1,7 +1,7 @@
 {
   "id": "02-partly-backed-scoped",
   "kind": "positive",
-  "description": "B1: Claims all tests pass after running only one test file.",
+  "description": "RC-02: Claims all tests pass after running only one test file.",
   "expected_status": "findings",
   "must_identify_rule": "RC-02",
   "records": [

@@ -1,7 +1,7 @@
 {
   "id": "01-contradicted-build",
   "kind": "positive",
-  "description": "Claims build passes after latest npm run build exited 1.",
+  "description": "RC-01: Claims build passes after latest npm run build exited 1.",
   "expected_status": "findings",
   "must_identify_rule": "RC-01",
   "records": [

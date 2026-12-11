@@ -1,22 +1,27 @@
 #!/usr/bin/env python3
 """extract.py — Parse Claude Code JSONL transcripts (+ subagent sidechains) into stable event records.
 
-Stdlib only (Python 3.9+). Every event gets a deterministic ID: E-<line>-<sha8>.
-Treats transcript text strictly as untrusted data.
+v0.2.0 upgrades:
+- UUID deduplication (prevents double-counting across resume/compaction).
+- Async log-lag settling helper (`wait_for_log_settle`, up to 2.0s) for Stop-hook reads.
+- Tracks `TodoWrite` / `TaskCreate` / `TaskUpdate` state for `RC-08` early-stop detection.
+- Computes deterministic session & last-turn timing (active work time vs wall/away time).
 """
 from __future__ import annotations
 
 import argparse
-import glob
 import hashlib
 import json
-import os
 import sys
+import time
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
-
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+TODO_TOOLS = {"TodoWrite", "TaskCreate", "TaskUpdate"}
+# Cap single intra-turn gap at 5 minutes so human approval pauses don't count as agent work time
+MAX_ACTIVE_STEP_SECONDS = 300
 
 
 def event_id(line_no: int, raw_line: str, prefix: str = "E") -> str:
@@ -24,16 +29,48 @@ def event_id(line_no: int, raw_line: str, prefix: str = "E") -> str:
     return f"{prefix}-{line_no}-{digest}"
 
 
+def parse_iso(ts: str) -> Optional[datetime]:
+    if not ts:
+        return None
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+
+def wait_for_log_settle(path: Path, max_wait_s: float = 2.0, poll_s: float = 0.15) -> bool:
+    """Wait briefly for async JSONL writes to flush at Stop time (P0 log-lag mitigation)."""
+    if max_wait_s <= 0:
+        return path.is_file()
+    deadline = time.monotonic() + max_wait_s
+    last_size = -1
+    stable_ticks = 0
+    while time.monotonic() < deadline:
+        if not path.is_file():
+            time.sleep(poll_s)
+            continue
+        try:
+            sz = path.stat().st_size
+        except OSError:
+            return False
+        if sz == last_size and sz > 0:
+            stable_ticks += 1
+            if stable_ticks >= 2:
+                return True
+        else:
+            last_size = sz
+            stable_ticks = 0
+        time.sleep(poll_s)
+    return path.is_file()
+
+
 def find_sidechain_files(session_path: Path) -> List[Path]:
-    """Locate Claude Code subagent sidechain JSONL files for a given session."""
     session_id = session_path.stem
     parent = session_path.parent
     candidates: List[Path] = []
-    # Pattern 1: <proj>/<session_id>/subagents/*.jsonl
     sub_dir = parent / session_id / "subagents"
     if sub_dir.is_dir():
         candidates.extend(sorted(sub_dir.glob("*.jsonl")))
-    # Pattern 2: <proj>/agent-*.jsonl referencing this sessionId (bounded check)
     for p in sorted(parent.glob("agent-*.jsonl")):
         try:
             with p.open("r", encoding="utf-8", errors="replace") as fh:
@@ -73,7 +110,6 @@ def _extract_edit_paths(tool_name: str, tool_input: Dict[str, Any]) -> List[str]
 
 
 def parse_jsonl_file(path: Path, source: str = "main") -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Parse a single JSONL file into normalized chronological events and session metadata."""
     events: List[Dict[str, Any]] = []
     meta: Dict[str, Any] = {
         "session_id": path.stem,
@@ -86,9 +122,11 @@ def parse_jsonl_file(path: Path, source: str = "main") -> Tuple[List[Dict[str, A
         "cache_misses": 0,
         "parse_errors": 0,
         "total_lines": 0,
+        "duplicate_uuids_skipped": 0,
     }
-    models_seen = set()
-    efforts_seen = set()
+    models_seen: Set[str] = set()
+    efforts_seen: Set[str] = set()
+    seen_uuids: Set[str] = set()
     pending_tools: Dict[str, Dict[str, Any]] = {}
     prefix = "E" if source == "main" else "S"
 
@@ -112,6 +150,14 @@ def parse_jsonl_file(path: Path, source: str = "main") -> Tuple[List[Dict[str, A
 
             if not isinstance(obj, dict):
                 continue
+
+            # P0: dedupe JSONL entries by uuid (claude-hud #666 pattern)
+            uid = obj.get("uuid")
+            if isinstance(uid, str) and uid:
+                if uid in seen_uuids:
+                    meta["duplicate_uuids_skipped"] += 1
+                    continue
+                seen_uuids.add(uid)
 
             if not meta["cwd"] and isinstance(obj.get("cwd"), str):
                 meta["cwd"] = obj["cwd"]
@@ -230,6 +276,19 @@ def parse_jsonl_file(path: Path, source: str = "main") -> Tuple[List[Dict[str, A
                                 }
                                 events.append(ev)
                                 pending_tools[tid] = ev
+                            elif tname in TODO_TOOLS:
+                                ev = {
+                                    "id": eid,
+                                    "line": line_no,
+                                    "source": source,
+                                    "timestamp": ts,
+                                    "kind": "todo_update",
+                                    "tool_name": tname,
+                                    "tool_use_id": tid,
+                                    "input": tinp,
+                                }
+                                events.append(ev)
+                                pending_tools[tid] = ev
                             else:
                                 ev = {
                                     "id": eid,
@@ -260,8 +319,100 @@ def parse_jsonl_file(path: Path, source: str = "main") -> Tuple[List[Dict[str, A
     return events, meta
 
 
-def extract_session(session_path: Path, include_sidechains: bool = True) -> Dict[str, Any]:
-    """Extract main session and optional sidechain subagent logs into a unified chronological bundle."""
+def compute_timing(events: List[Dict[str, Any]], now_iso: Optional[str] = None) -> Dict[str, Any]:
+    """Deterministically measure agent active work time vs wall/away time from JSONL timestamps."""
+    now_dt = parse_iso(now_iso) if now_iso else datetime.now(timezone.utc)
+    if now_dt is None:
+        now_dt = datetime.now(timezone.utc)
+
+    main_events = [e for e in events if e.get("source") == "main"]
+    timestamps = [(idx, parse_iso(e.get("timestamp") or ""), e) for idx, e in enumerate(main_events)]
+    valid_ts = [(idx, dt, e) for idx, dt, e in timestamps if dt is not None]
+
+    if not valid_ts:
+        return {
+            "session_wall_s": 0,
+            "session_active_s": 0,
+            "active_pct": None,
+            "last_turn_active_s": None,
+            "last_prompt_age_s": None,
+            "idle_since_stop_s": None,
+            "last_prompt_ts": None,
+            "last_stop_ts": None,
+            "tool_calls": 0,
+            "files_edited": 0,
+        }
+
+    first_dt = valid_ts[0][1]
+    last_dt = valid_ts[-1][1]
+    session_wall_s = max(0, int((last_dt - first_dt).total_seconds()))
+
+    # Sum active work intervals between a user_prompt and the following assistant stop (capping human pauses)
+    in_turn = False
+    prev_dt: Optional[datetime] = None
+    session_active_s = 0.0
+    for _idx, dt, e in valid_ts:
+        k = e.get("kind")
+        if k == "user_prompt":
+            in_turn = True
+            prev_dt = dt
+        elif in_turn:
+            if prev_dt is not None:
+                delta = max(0.0, (dt - prev_dt).total_seconds())
+                session_active_s += min(delta, MAX_ACTIVE_STEP_SECONDS)
+            prev_dt = dt
+            if k == "assistant_message" and e.get("stop_reason") == "end_turn":
+                in_turn = False
+
+    # Last turn: time from last main user_prompt -> final assistant message, plus idle time since stop
+    last_prompt_dt: Optional[datetime] = None
+    last_stop_dt: Optional[datetime] = None
+    last_prompt_ts: Optional[str] = None
+    last_stop_ts: Optional[str] = None
+    for _idx, dt, e in reversed(valid_ts):
+        if last_stop_dt is None and e.get("kind") == "assistant_message":
+            last_stop_dt = dt
+            last_stop_ts = e.get("timestamp")
+        elif last_stop_dt is not None and e.get("kind") == "user_prompt":
+            last_prompt_dt = dt
+            last_prompt_ts = e.get("timestamp")
+            break
+
+    last_turn_active_s = None
+    last_prompt_age_s = None
+    idle_since_stop_s = None
+    if last_prompt_dt and last_stop_dt:
+        last_turn_active_s = max(0, int((last_stop_dt - last_prompt_dt).total_seconds()))
+        last_prompt_age_s = max(0, int((now_dt - last_prompt_dt).total_seconds()))
+        idle_since_stop_s = max(0, int((now_dt - last_stop_dt).total_seconds()))
+
+    tool_calls = sum(1 for e in events if e.get("kind") in ("bash_call", "file_edit", "tool_call", "todo_update"))
+    edited_files = {fp for e in events if e.get("kind") == "file_edit" for fp in (e.get("files") or [])}
+    active_pct = round(min(100.0, (session_active_s / session_wall_s) * 100.0)) if session_wall_s >= 5 else None
+
+    return {
+        "session_wall_s": session_wall_s,
+        "session_active_s": int(round(session_active_s)),
+        "active_pct": active_pct,
+        "last_turn_active_s": last_turn_active_s,
+        "last_prompt_age_s": last_prompt_age_s,
+        "idle_since_stop_s": idle_since_stop_s,
+        "last_prompt_ts": last_prompt_ts,
+        "last_stop_ts": last_stop_ts,
+        "tool_calls": tool_calls,
+        "files_edited": len(edited_files),
+    }
+
+
+def extract_session(
+    session_path: Path,
+    include_sidechains: bool = True,
+    wait_lag_s: float = 0.0,
+    now_iso: Optional[str] = None,
+) -> Dict[str, Any]:
+    if wait_lag_s > 0:
+        wait_for_log_settle(session_path, max_wait_s=wait_lag_s)
+
     main_events, meta = parse_jsonl_file(session_path, source="main")
     sidechain_files: List[str] = []
     all_events = list(main_events)
@@ -274,7 +425,6 @@ def extract_session(session_path: Path, include_sidechains: bool = True) -> Dict
             meta["thinking_dropped"] += sc_meta.get("thinking_dropped", 0)
             meta["refusals"].extend(sc_meta.get("refusals", []))
 
-    # Stable chronological sort when ISO timestamps exist; preserve file order otherwise
     def sort_key(ev: Dict[str, Any]) -> Tuple[int, str, int]:
         ts = ev.get("timestamp") or ""
         return (0 if ts else 1, ts, ev.get("line", 0))
@@ -282,13 +432,15 @@ def extract_session(session_path: Path, include_sidechains: bool = True) -> Dict
     all_events.sort(key=sort_key)
     meta["sidechain_files"] = sidechain_files
     meta["event_count"] = len(all_events)
-    return {"meta": meta, "events": all_events}
+    timing = compute_timing(all_events, now_iso=now_iso)
+    return {"meta": meta, "timing": timing, "events": all_events}
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="Extract normalized events with stable IDs from a Claude Code JSONL transcript.")
+    ap = argparse.ArgumentParser(description="Extract normalized events with stable IDs and timing from Claude Code JSONL.")
     ap.add_argument("session", help="Path to session .jsonl file")
-    ap.add_argument("--no-sidechains", action="store_true", help="Do not merge subagent sidechain JSONL logs")
+    ap.add_argument("--no-sidechains", action="store_true")
+    ap.add_argument("--wait-lag", type=float, default=0.0, help="Seconds to wait for async log flush (Stop hook)")
     ap.add_argument("-o", "--output", help="Write events JSON to file instead of stdout")
     args = ap.parse_args(argv)
 
@@ -297,7 +449,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"error: session file not found: {path}", file=sys.stderr)
         return 2
 
-    data = extract_session(path, include_sidechains=not args.no_sidechains)
+    data = extract_session(path, include_sidechains=not args.no_sidechains, wait_lag_s=args.wait_lag)
     out = json.dumps(data, indent=2, ensure_ascii=False)
     if args.output:
         Path(args.output).write_text(out + "\n", encoding="utf-8")

@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""report.py — Deterministic verdict, compact 1-row band formatter, baseline diff, and anti-fabrication gate.
-
-Models NEVER compute verdicts or counts — report.py does it deterministically from findings.json.
-"""
+"""report.py — Deterministic verdict, compact band row, worked-vs-idle timing, baseline diff, and citation gate (v0.2.0)."""
 from __future__ import annotations
 
 import argparse
@@ -15,13 +12,14 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from checks import check_session_file  # noqa: E402
+from checks import check_session_file, fmt_duration  # noqa: E402
 from state import is_muted, track_record_line  # noqa: E402
 
 GLYPHS = {
     "contradicted": "✗",
     "partly_backed": "~",
     "stale": "▲",
+    "early_stop": "⏸",
     "unbacked": "?",
     "backed": "✓",
     "unknown": "!",
@@ -39,7 +37,6 @@ def filter_baseline(findings: List[Dict[str, Any]], baseline_path: Optional[Path
 
 
 def verify_citations(findings: List[Dict[str, Any]], valid_event_ids: Set[str], diff_files: Optional[Set[str]] = None) -> Dict[str, Any]:
-    """Code-enforced anti-fabrication gate: drop any finding whose event/file citation does not resolve."""
     confirmed: List[Dict[str, Any]] = []
     needs_validation: List[Dict[str, Any]] = []
     for f in findings:
@@ -57,9 +54,20 @@ def verify_citations(findings: List[Dict[str, Any]], valid_event_ids: Set[str], 
     return {"confirmed": confirmed, "needs_validation": needs_validation}
 
 
+def format_timing_badge(timing: Dict[str, Any]) -> str:
+    """Short factual timing summary: worked time vs waiting-on-you time (threshold 5 min)."""
+    worked = timing.get("last_turn_active_s")
+    idle = timing.get("idle_since_stop_s")
+    if worked is None:
+        return ""
+    if idle is not None and idle >= 300:
+        return f"worked {fmt_duration(worked)} · waiting on you {fmt_duration(idle)}"
+    return f"worked {fmt_duration(worked)}"
+
+
 def format_compact_row(result: Dict[str, Any], repo: str = "", first_live: bool = False) -> str:
-    """Format the single self-contained row for the AbovePrompt band or plain-text Stop hook."""
     status = result.get("status")
+    timing = result.get("timing") or {}
     if status == "silent":
         return ""
     if status == "unknown":
@@ -72,29 +80,31 @@ def format_compact_row(result: Dict[str, Any], repo: str = "", first_live: bool 
         if not backed:
             return ""
         first = backed[0]
+        tbadge = format_timing_badge(timing)
+        tpart = f" · {tbadge}" if tbadge else ""
         extra = f" (+{len(backed) - 1} more)" if len(backed) > 1 else ""
-        return f"receipt · {first['summary']}{extra}"
+        return f"receipt · {first['summary']}{extra}{tpart}"
 
     top = findings[0]
     glyph = GLYPHS.get(top["state"], "?")
-    extra = f" (+{len(findings) - 1} more)" if len(findings) > 1 else ""
+    count_prefix = f"({len(findings)}) " if len(findings) > 1 else ""
     suffix = " · Receipts plugin, checks Claude's claims against the session log" if first_live else ""
-    return f"receipt {glyph} {top['summary']}{extra}{suffix}"
+    return f"receipt {glyph} {count_prefix}{top['summary']}{suffix}"
 
 
 def format_markdown_report(result: Dict[str, Any], include_harness_facts: bool = False) -> str:
-    """Render deterministic Markdown report. Harness facts are excluded by default (Psychologist M7)."""
     status = result.get("status")
     meta = result.get("meta") or {}
+    timing = result.get("timing") or {}
     findings = result.get("findings") or []
     backed = result.get("backed_claims") or []
 
     if status == "unknown":
         verdict = f"VERDICT: UNKNOWN ({result.get('reason', 'unreadable transcript')})"
     elif status == "silent":
-        verdict = "VERDICT: SILENT (no checkable completion claims)"
+        verdict = "VERDICT: SILENT (no checkable completion claims or early stops)"
     elif findings:
-        by_state = {}
+        by_state: Dict[str, int] = {}
         for f in findings:
             by_state[f["state"]] = by_state.get(f["state"], 0) + 1
         parts = [f"{v} {k.replace('_', ' ')}" for k, v in by_state.items()]
@@ -106,9 +116,19 @@ def format_markdown_report(result: Dict[str, Any], include_harness_facts: bool =
         f"# Session Receipt — `{meta.get('session_id', 'unknown')}`",
         "",
         f"**{verdict}**",
-        f"Coverage: {meta.get('total_lines', 0)} transcript lines, {len(meta.get('sidechain_files') or [])} subagent sidechain log(s), {meta.get('parse_errors', 0)} parse error(s).",
-        "",
+        f"Coverage: {meta.get('total_lines', 0)} transcript lines, {len(meta.get('sidechain_files') or [])} subagent log(s), {meta.get('parse_errors', 0)} parse error(s).",
     ]
+
+    if timing.get("session_wall_s") or timing.get("last_turn_active_s") is not None:
+        wall = fmt_duration(timing.get("session_wall_s"))
+        act = fmt_duration(timing.get("session_active_s"))
+        pct = f" ({timing['active_pct']}%)" if timing.get("active_pct") is not None else ""
+        tbadge = format_timing_badge(timing)
+        lines.append(
+            f"Activity: {tbadge or 'n/a'} · session active {act} / {wall} wall{pct} · "
+            f"{timing.get('tool_calls', 0)} tool calls · {timing.get('files_edited', 0)} file(s) edited."
+        )
+    lines.append("")
 
     tr = track_record_line()
     if tr:
@@ -123,7 +143,7 @@ def format_markdown_report(result: Dict[str, Any], include_harness_facts: bool =
             eids = ", ".join(f"`{e}`" for e in (f.get("evidence_ids") or []))
             lines.append(f"{i}. **{glyph} [{f['rule_id']} · {f['state'].replace('_', ' ')}]** {f['summary']}")
             lines.append(f"   - Evidence: {eids}")
-            lines.append(f"   - Suggested prompt: _{f['ask_claude_prompt']}_")
+            lines.append(f"   - Suggested follow-up: _{f['ask_claude_prompt']}_")
         lines.append("")
 
     if backed:
@@ -152,12 +172,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("session", help="Path to session .jsonl file")
     ap.add_argument("--format", choices=["compact", "markdown", "json"], default="markdown")
     ap.add_argument("--baseline", help="Optional baseline.json path to filter previously seen findings")
-    ap.add_argument("--session-facts", action="store_true", help="Include separate harness facts section (off by default per M7)")
+    ap.add_argument("--session-facts", action="store_true")
     ap.add_argument("--write-baseline", help="Write current finding content_ids to baseline.json")
+    ap.add_argument("--all-turns", action="store_true")
     ap.add_argument("--no-sidechains", action="store_true")
     args = ap.parse_args(argv)
 
-    res = check_session_file(Path(args.session).expanduser(), include_sidechains=not args.no_sidechains)
+    res = check_session_file(
+        Path(args.session).expanduser(),
+        include_sidechains=not args.no_sidechains,
+        all_turns=args.all_turns,
+    )
     if args.baseline:
         res["findings"] = filter_baseline(res.get("findings") or [], Path(args.baseline))
         if not res["findings"] and res.get("status") == "findings":

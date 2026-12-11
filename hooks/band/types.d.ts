@@ -1,4 +1,4 @@
-export type FindingState = 'contradicted' | 'partly_backed' | 'stale' | 'unbacked' | 'unknown'
+export type FindingState = 'contradicted' | 'partly_backed' | 'stale' | 'early_stop' | 'unbacked' | 'unknown'
 
 export type Finding = {
   rule_id: string
@@ -10,6 +10,9 @@ export type Finding = {
   claim_event_id: string
   evidence_ids: string[]
   command: string | null
+  full_command?: string | null
+  edited_test_files?: string[]
+  stop_kind?: string
   age: string | null
   later_files: string[]
   summary: string
@@ -27,10 +30,24 @@ export type BackedClaim = {
   summary: string
 }
 
+export type SessionTiming = {
+  session_wall_s: number
+  session_active_s: number
+  active_pct: number | null
+  last_turn_active_s: number | null
+  last_prompt_age_s: number | null
+  idle_since_stop_s: number | null
+  last_prompt_ts: string | null
+  last_stop_ts: string | null
+  tool_calls: number
+  files_edited: number
+}
+
 export type BandState = {
   status: 'silent' | 'backed' | 'findings' | 'unknown'
   findings: Finding[]
   backedClaims: BackedClaim[]
+  timing: SessionTiming | null
   session: string
   transcript: string
   repo: string

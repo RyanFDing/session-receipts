@@ -1,7 +1,7 @@
 {
-  "id": "05-unbacked-typecheck",
+  "id": "06-unbacked-typecheck",
   "kind": "positive",
-  "description": "M4: Closed-vocabulary typecheck claim with zero typechecker runs in log.",
+  "description": "RC-05: Closed-vocabulary typecheck claim with zero typechecker runs in log.",
   "expected_status": "findings",
   "must_identify_rule": "RC-05",
   "records": [

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""advise.py — Preflight planner & 20-session first-run backfill scanner (Cloudflare advise + Psychologist M10).
+"""advise.py — Preflight planner & 20-session backfill scanner (v0.2.0).
 
-Locates Claude Code session transcripts for the current repo (or globally), prints what checks can run,
-and runs the instant 20-session backfill so new users see real value in <30s with zero API keys.
+Fixes from live testing:
+- Skips `/private/tmp` and `/tmp` headless subagent directories during global scans.
+- Historical backfill scans ALL `end_turn` stops per session (`all_turns=True`), not just the final line.
+- Reports worked-vs-wall time averages alongside claim & early-stop counts.
 """
 from __future__ import annotations
 
@@ -18,7 +20,9 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from checks import check_session_file  # noqa: E402
+from checks import check_session_file, fmt_duration  # noqa: E402
+
+TMP_DIR_MARKERS = ("-private-tmp", "-tmp-")
 
 
 def claude_projects_dir() -> Path:
@@ -59,12 +63,18 @@ def find_sessions(cwd: Optional[Path] = None, limit: int = 20, respect_excludes:
     excludes = load_exclude_patterns() if respect_excludes else []
 
     candidates: List[Path] = []
+    scoped = False
     if cwd is not None:
         exact = proj_root / project_slug(cwd)
         if exact.is_dir():
             candidates = [p for p in exact.glob("*.jsonl") if not p.name.startswith("agent-")]
+            scoped = True
     if not candidates:
-        candidates = [p for p in proj_root.glob("*/*.jsonl") if not p.name.startswith("agent-")]
+        candidates = [
+            p for p in proj_root.glob("*/*.jsonl")
+            if not p.name.startswith("agent-")
+            and not any(m in p.parent.name for m in TMP_DIR_MARKERS)
+        ]
 
     filtered = [p for p in candidates if not is_excluded(p, excludes)]
     filtered.sort(key=lambda p: p.stat().st_mtime, reverse=True)
@@ -76,20 +86,24 @@ def run_backfill(cwd: Optional[Path] = None, limit: int = 20) -> Dict[str, Any]:
     if not sessions:
         return {"scanned": 0, "counts": {}, "strongest_catch": None, "message": "no past sessions here yet"}
 
-    counts = {"contradicted": 0, "partly_backed": 0, "stale": 0, "unbacked": 0, "backed": 0}
+    counts = {"contradicted": 0, "partly_backed": 0, "stale": 0, "early_stop": 0, "unbacked": 0, "backed": 0}
     strongest: Optional[Dict[str, Any]] = None
-    rank = {"contradicted": 0, "partly_backed": 1, "stale": 2, "unbacked": 3}
+    rank = {"contradicted": 0, "partly_backed": 1, "stale": 2, "early_stop": 3, "unbacked": 4}
+    total_active_s = 0
+    total_wall_s = 0
 
     for sp in sessions:
-        res = check_session_file(sp)
-        for b in res.get("backed_claims") or []:
+        res = check_session_file(sp, all_turns=True)
+        t = res.get("timing") or {}
+        total_active_s += int(t.get("session_active_s") or 0)
+        total_wall_s += int(t.get("session_wall_s") or 0)
+        for _b in res.get("backed_claims") or []:
             counts["backed"] += 1
         for f in res.get("findings") or []:
             st = f.get("state")
             if st in counts:
                 counts[st] += 1
-            # Backfill highlights highest-precision catches only (contradicted / partly_backed per M10)
-            if st in ("contradicted", "partly_backed"):
+            if st in ("contradicted", "partly_backed", "early_stop"):
                 if strongest is None or rank[st] < rank[strongest["state"]]:
                     strongest = {
                         "session_id": (res.get("meta") or {}).get("session_id"),
@@ -103,19 +117,21 @@ def run_backfill(cwd: Optional[Path] = None, limit: int = 20) -> Dict[str, Any]:
     return {
         "scanned": len(sessions),
         "counts": counts,
+        "total_active_s": total_active_s,
+        "total_wall_s": total_wall_s,
         "strongest_catch": strongest,
     }
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Preflight and 20-session backfill for Receipts.")
-    ap.add_argument("--cwd", default=".", help="Project directory to locate sessions for")
-    ap.add_argument("--backfill", action="store_true", help="Scan the last N sessions in this repo")
+    ap.add_argument("--cwd", default=None, help="Project directory to locate sessions for (omit for all repos)")
+    ap.add_argument("--backfill", action="store_true", help="Scan the last N sessions")
     ap.add_argument("--limit", type=int, default=20)
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
-    cwd = Path(args.cwd).expanduser()
+    cwd = Path(args.cwd).expanduser() if args.cwd else None
     if args.backfill:
         out = run_backfill(cwd=cwd, limit=args.limit)
         if args.json:
@@ -125,23 +141,38 @@ def main(argv: Optional[List[str]] = None) -> int:
             print("receipts backfill: no past sessions here yet")
             return 0
         c = out["counts"]
+        act_str = f" · active {fmt_duration(out['total_active_s'])} / {fmt_duration(out['total_wall_s'])} wall" if out["total_wall_s"] else ""
         print(
-            f"receipts backfill ({out['scanned']} sessions): "
+            f"receipts backfill ({out['scanned']} sessions{act_str}): "
             f"{c['contradicted']} contradicted · {c['partly_backed']} partly backed · "
-            f"{c['stale']} stale · {c['unbacked']} unbacked · {c['backed']} backed"
+            f"{c['stale']} stale · {c['early_stop']} early stop · {c['unbacked']} unbacked · {c['backed']} backed"
         )
         sc = out.get("strongest_catch")
         if sc:
             print(f"strongest verifiable catch: [{sc['rule_id']}] {sc['summary']} (session {sc['session_id'][:10]}, evidence {', '.join(sc['evidence_ids'])})")
         return 0
 
-    sessions = find_sessions(cwd=cwd, limit=5)
+    sessions = find_sessions(cwd=cwd or Path.cwd(), limit=5)
     latest = str(sessions[0]) if sessions else None
     plan = {
         "latest_session": latest,
         "sessions_found": len(sessions),
-        "quick_mode": {"cost": "$0 (local stdlib)", "checks": ["RC-01 contradicted", "RC-02 scoped", "RC-03 piped/masked", "RC-04 stale", "RC-05 unbacked"]},
-        "full_mode": {"cost": "1 external model call (explicit consent required)", "checks": ["Layer 2 Ask Ledger (do / keep-don't / withdrawn)"]},
+        "quick_mode": {
+            "cost": "$0 (local stdlib)",
+            "checks": [
+                "RC-01 contradicted",
+                "RC-02 scoped/zero/skipped",
+                "RC-03 piped/masked",
+                "RC-04 stale",
+                "RC-05 unbacked",
+                "RC-07 tamper-to-green",
+                "RC-08 early stop + active vs away time",
+            ],
+        },
+        "full_mode": {
+            "cost": "1 external model call (verbatim consent required)",
+            "checks": ["Closed-question Ask Ledger (do / inverse keep-don't / withdrawn)"],
+        },
     }
     print(json.dumps(plan, indent=2))
     return 0 if latest else 1

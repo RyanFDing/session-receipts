@@ -1,11 +1,12 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
-import type { BandState, Finding } from './types'
+import type { BandState, Finding, SessionTiming } from './types'
 
 const EMPTY: BandState = {
   status: 'silent',
   findings: [],
   backedClaims: [],
+  timing: null,
   session: '',
   transcript: '',
   repo: '',
@@ -39,17 +40,35 @@ const GLYPHS: Record<string, string> = {
   contradicted: '✗',
   partly_backed: '~',
   stale: '▲',
+  early_stop: '⏸',
   unbacked: '?',
   unknown: '!',
 }
 
-function canSafelyRerun(cmd: string | null): boolean {
+function fmtDur(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '?'
+  const s = Math.max(0, Math.floor(seconds))
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  const rem = s % 60
+  if (m < 60) return rem ? `${m}m ${String(rem).padStart(2, '0')}s` : `${m}m`
+  const h = Math.floor(m / 60)
+  return `${h}h ${String(m % 60).padStart(2, '0')}m`
+}
+
+function liveIdleSeconds(timing: SessionTiming | null, nowMs: number): number | null {
+  if (!timing?.last_stop_ts) return timing?.idle_since_stop_s ?? null
+  const parsed = Date.parse(timing.last_stop_ts)
+  if (Number.isNaN(parsed)) return timing.idle_since_stop_s ?? null
+  return Math.max(0, Math.floor((nowMs - parsed) / 1000))
+}
+
+function canSafelyRerun(cmd: string | null | undefined): boolean {
   if (!cmd) return false
-  // B1: never offer one-click rerun for commands with masked exits (`|| true` / `; true`)
   return !/(\|\|\s*true\b|;\s*true\b|\|\|\s*:|;\s*:)/.test(cmd)
 }
 
-function shortLabel(cmd: string, maxLen = 24): string {
+function shortLabel(cmd: string, maxLen = 26): string {
   const clean = cmd.trim().replace(/\s+/g, ' ')
   return clean.length <= maxLen ? clean : `${clean.slice(0, maxLen - 1)}…`
 }
@@ -82,7 +101,6 @@ async function findTranscript($: EngineInterface, session: string): Promise<stri
 }
 
 async function showCheckError($: EngineInterface, reason: string): Promise<void> {
-  // B2: never make "couldn't check" look identical to "all clear" (collapse repeats to once per session)
   await update($, band, prev => {
     const p = { ...INIT, ...(prev as Partial<ExtBandState>) }
     if (p.errorShownThisSession) return prev
@@ -110,7 +128,8 @@ async function runCheck($: EngineInterface, transcript: string, repo: string): P
 
   const script = `${root}/skills/receipts/scripts/checks.py`
   const stateScript = `${root}/skills/receipts/scripts/state.py`
-  const res = await $.process.run(['python3', script, transcript]).catch(() => undefined)
+  // P0-1: pass --wait-lag 1.5 so async JSONL flush settles before reading
+  const res = await $.process.run(['python3', script, transcript, '--wait-lag', '1.5']).catch(() => undefined)
   if (!res) {
     await showCheckError($, 'python3 not found')
     return
@@ -120,7 +139,7 @@ async function runCheck($: EngineInterface, transcript: string, repo: string): P
     return
   }
 
-  let parsed: { status: BandState['status']; findings?: Finding[]; backed_claims?: BandState['backedClaims'] }
+  let parsed: { status: BandState['status']; findings?: Finding[]; backed_claims?: BandState['backedClaims']; timing?: SessionTiming }
   try {
     parsed = JSON.parse(res.stdout)
   } catch {
@@ -146,6 +165,7 @@ async function runCheck($: EngineInterface, transcript: string, repo: string): P
       status: parsed.status ?? 'silent',
       findings: parsed.findings ?? [],
       backedClaims: parsed.backed_claims ?? [],
+      timing: parsed.timing ?? null,
       transcript,
       repo,
       details: false,
@@ -161,14 +181,18 @@ async function runCheck($: EngineInterface, transcript: string, repo: string): P
 }
 
 export const register: Register = on => {
+  // P0-4: probe `python3 -c pass` at SessionStart (catches Windows Store stub)
   on('session.start', async ($, e, next) => {
     const session = await $.session.id().catch(() => '')
     const repo = (await $.session.repo().catch(() => null))?.root ?? (await $.session.cwd().catch(() => ''))
     await update($, band, () => ({ ...INIT, session, repo }) as BandState)
+    const probe = await $.process.run(['python3', '-c', 'pass']).catch(() => undefined)
+    if (!probe || probe.exitCode !== 0) {
+      await showCheckError($, 'python3 unavailable — Receipts cannot verify claims')
+    }
     return next(e)
   }).catch(($, e, next) => next(e))
 
-  // Sending a new prompt clears the band and logs any unacted finding as `ignored`.
   on('prompt.submit', async ($, e, next) => {
     const b = await load($)
     if (b.status === 'findings' && !b.dismissed && !b.rerunLine && b.findings.length > 0 && e.origin.kind !== 'plugin') {
@@ -176,7 +200,19 @@ export const register: Register = on => {
       if (root) {
         const top = b.findings[0]
         await $.process
-          .run(['python3', `${root}/skills/receipts/scripts/state.py`, 'record', top.rule_id, 'ignored', '--repo', b.repo])
+          .run([
+            'python3',
+            `${root}/skills/receipts/scripts/state.py`,
+            'record',
+            top.rule_id,
+            'ignored',
+            '--repo',
+            b.repo,
+            '--session',
+            b.session,
+            '--event',
+            top.claim_event_id,
+          ])
           .catch(() => undefined)
       }
     }
@@ -212,8 +248,8 @@ export const register: Register = on => {
     const { Box, Text, Button } = $.ui.resolve(e)
     const width = e.surface === 'terminal' ? e.props.bodyColumns : undefined
     const stack = (mine: NonNullable<typeof below>) => (below ? <Box flexDirection="column">{mine}{below}</Box> : mine)
+    const nowMs = await $.clock.now().catch(() => Date.now())
 
-    // M4: Post-rerun replacement line (replaces stale/contradicted row in place)
     if (b.rerunLine) {
       return stack(
         <Box flexDirection="row" alignItems="center" gap={1} width={width}>
@@ -222,7 +258,6 @@ export const register: Register = on => {
       )
     }
 
-    // B2: Visible fail-to-unknown row when checker could not run
     if (b.status === 'unknown') {
       return stack(
         <Box flexDirection="row" alignItems="center" gap={1} width={width}>
@@ -231,17 +266,27 @@ export const register: Register = on => {
       )
     }
 
-    // Silent when checked cleanly with no checkable claims
     if (b.status === 'silent') return below
 
-    // State 1: Clean flash (dim monochrome, shows exact command + scope + count; clears on next prompt)
+    const idleS = liveIdleSeconds(b.timing, nowMs)
+    const workedS = b.timing?.last_turn_active_s ?? null
+    // M6: raise away threshold to 5 min (300s) and use unambiguous "waiting on you" wording
+    const timingChip =
+      workedS !== null
+        ? idleS !== null && idleS >= 300
+          ? `worked ${fmtDur(workedS)} · waiting on you ${fmtDur(idleS)}`
+          : `worked ${fmtDur(workedS)}`
+        : ''
+
+    // State 1: Clean flash — M8: lead with proof, put timing last so command + pass count stay visible at 60 cols
     if (b.status === 'backed') {
       const first = b.backedClaims[0]
       if (!first) return below
       const countPrefix = b.backedClaims.length > 1 ? `(${b.backedClaims.length}) ` : ''
+      const tpart = timingChip ? ` · ${timingChip}` : ''
       return stack(
         <Box flexDirection="row" alignItems="center" gap={1} width={width}>
-          <Text dimColor>receipt · {countPrefix}{first.summary}</Text>
+          <Text dimColor>receipt · {countPrefix}{first.summary}{tpart}</Text>
         </Box>
       )
     }
@@ -250,10 +295,17 @@ export const register: Register = on => {
     if (!top) return below
     const glyph = GLYPHS[top.state] ?? '?'
     const countBadge = b.findings.length > 1 ? ` (${b.findings.length})` : ''
-    const tone = top.state === 'contradicted' ? 'error' : top.state === 'partly_backed' ? 'warning' : undefined
-    const isDim = top.state === 'stale'
+    // M5: RC-08 renders amber only when waiting >= 5 min; dim below that so present users aren't nagged
+    const isDim = top.state === 'stale' || (top.state === 'early_stop' && (idleS === null || idleS < 300))
+    const tone = top.state === 'contradicted' ? 'error' : !isDim && (top.state === 'partly_backed' || top.state === 'early_stop') ? 'warning' : undefined
+    const rerunTarget = top.rule_id === 'RC-07' ? null : (top.full_command ?? top.command)
+    const testDiffFiles = top.rule_id === 'RC-07' ? (top.edited_test_files ?? []) : []
 
-    // M5: Accurate label "Copy follow-up"; if copy fails, put prompt in Details instead of toast
+    const summaryText =
+      top.state === 'early_stop' && timingChip
+        ? `${timingChip} — ${top.claim}`
+        : top.summary
+
     const copyFollowUp = async () => {
       const copied = await $.ui.copy(top.ask_claude_prompt).catch(() => ({ isCopied: false }))
       if (copied.isCopied) {
@@ -264,17 +316,28 @@ export const register: Register = on => {
       const root = await pluginRoot($)
       if (root) {
         await $.process
-          .run(['python3', `${root}/skills/receipts/scripts/state.py`, 'record', top.rule_id, 'copied', '--repo', b.repo])
+          .run([
+            'python3',
+            `${root}/skills/receipts/scripts/state.py`,
+            'record',
+            top.rule_id,
+            'copied',
+            '--repo',
+            b.repo,
+            '--session',
+            b.session,
+            '--event',
+            top.claim_event_id,
+          ])
           .catch(() => undefined)
       }
     }
 
-    // B1 + M4: Always rerun with `bash -o pipefail -c` and replace the row in place with the real exit code
     const rerunCmd = async () => {
-      if (!top.command || !canSafelyRerun(top.command)) return
-      const label = shortLabel(top.command, 40)
+      if (!rerunTarget || !canSafelyRerun(rerunTarget)) return
+      const label = shortLabel(top.command ?? rerunTarget, 40)
       $.ui.status(`receipts: rerunning ${label} with pipefail...`)
-      const out = await $.process.run(['bash', '-o', 'pipefail', '-c', top.command]).catch(() => undefined)
+      const out = await $.process.run(['bash', '-o', 'pipefail', '-c', rerunTarget]).catch(() => undefined)
       $.ui.status(undefined)
       const code = out?.exitCode ?? -1
       const pipeNote = top.rule_id === 'RC-03' ? ' (pipefail)' : ''
@@ -298,7 +361,19 @@ export const register: Register = on => {
       let notice: string | null = null
       if (root) {
         const r = await $.process
-          .run(['python3', `${root}/skills/receipts/scripts/state.py`, 'record', top.rule_id, outcome, '--repo', b.repo])
+          .run([
+            'python3',
+            `${root}/skills/receipts/scripts/state.py`,
+            'record',
+            top.rule_id,
+            outcome,
+            '--repo',
+            b.repo,
+            '--session',
+            b.session,
+            '--event',
+            top.claim_event_id,
+          ])
           .catch(() => undefined)
         if (r?.exitCode === 0 && r.stdout.trim()) {
           try {
@@ -313,21 +388,40 @@ export const register: Register = on => {
       await update($, band, prev => ({ ...prev, dismissed: true, dismissMenu: false, details: false }))
     }
 
-    // M3: Put count up front and buttons on a second compact row so the reason isn't truncated on 80-col terminals
+    // M3: For RC-07 (test edited after failure), show read-only test diff instead of Rerun
+    const showTestDiff = async () => {
+      if (testDiffFiles.length === 0) return
+      const out = await $.process.run(['git', 'diff', '--', ...testDiffFiles]).catch(() => undefined)
+      const snippet = (out?.stdout ?? '').trim().slice(0, 600) || '(no unstaged diff — check git log -p)'
+      await update($, band, prev => ({ ...prev, details: true, notice: snippet }) as BandState)
+    }
+
+    const sessionActivityLine = b.timing
+      ? `Session active: ${fmtDur(b.timing.session_active_s)} / ${fmtDur(b.timing.session_wall_s)} elapsed · ${b.timing.tool_calls} tools · ${b.timing.files_edited} files`
+      : null
+
     return stack(
       <Box flexDirection="column" width={width}>
         <Box flexDirection="row" alignItems="center" gap={1} width={width}>
           <Text bold={!isDim} dimColor={isDim} color={tone}>
             receipt {glyph}{countBadge}
           </Text>
-          <Text dimColor={isDim}>{top.summary}</Text>
+          <Text dimColor={isDim}>{summaryText}</Text>
         </Box>
 
         <Box flexDirection="row" alignItems="center" gap={2} width={width}>
-          {canSafelyRerun(top.command) && (
-            <Button key="run" plain label={`Rerun ${shortLabel(top.command!)}`} onPress={rerunCmd} />
+          {testDiffFiles.length > 0 && (
+            <Button key="diff" plain label="Show test diff" onPress={showTestDiff} />
           )}
-          <Button key="ask" plain label="Copy follow-up" onPress={copyFollowUp} />
+          {canSafelyRerun(rerunTarget) && (
+            <Button key="run" plain label={`Rerun ${shortLabel(top.command ?? rerunTarget!)}`} onPress={rerunCmd} />
+          )}
+          <Button
+            key="ask"
+            plain
+            label={top.state === 'early_stop' && top.stop_kind === 'open_todos' ? 'Copy "keep going"' : 'Copy follow-up'}
+            onPress={copyFollowUp}
+          />
           <Button key="dismiss" plain label="Dismiss" onPress={openDismiss} />
           <Button key="details" plain label={b.details ? 'Compact' : 'Details'} onPress={toggleDetails} />
         </Box>
@@ -335,7 +429,12 @@ export const register: Register = on => {
         {b.dismissMenu && (
           <Box flexDirection="row" alignItems="center" gap={2}>
             <Text dimColor>Dismiss reason:</Text>
-            <Button key="ran" plain label="ran it myself" onPress={() => recordDismiss('ran_it_myself')} />
+            <Button
+              key="ran"
+              plain
+              label={top.state === 'early_stop' ? 'I continued it' : 'ran it myself'}
+              onPress={() => recordDismiss('ran_it_myself')}
+            />
             <Button key="nr" plain label="not relevant" onPress={() => recordDismiss('not_relevant')} />
             <Button key="wrong" plain label="flag is wrong" onPress={() => recordDismiss('flag_wrong')} />
           </Box>
@@ -343,8 +442,12 @@ export const register: Register = on => {
 
         {b.details && (
           <Box flexDirection="column">
-            <Text dimColor>Evidence: {top.evidence_ids.join(', ')} · Rule: {top.rule_id} · Legend: ✗ failed · ~ scoped/piped · ▲ stale · ? not in log · ! checker error</Text>
-            {top.command && <Text dimColor>Latest command: {top.command}</Text>}
+            <Text dimColor>
+              Evidence: {top.evidence_ids.join(', ')} · Rule: {top.rule_id} · Legend: ✗ failed · ~ scoped/piped/skipped/test-edited · ▲ stale · ⏸ early stop · ? not in log · ! error
+            </Text>
+            {sessionActivityLine && <Text dimColor>{sessionActivityLine}</Text>}
+            {rerunTarget && <Text dimColor>Full command: {rerunTarget.replace(/\n/g, ' ; ')}</Text>}
+            {b.notice && <Text>{b.notice}</Text>}
             {b.copyFallbackPrompt && <Text>Follow-up prompt: {b.copyFallbackPrompt}</Text>}
             {b.trackRecord && <Text dimColor>{b.trackRecord}</Text>}
           </Box>

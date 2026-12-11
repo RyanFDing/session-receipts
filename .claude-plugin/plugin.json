@@ -1,7 +1,7 @@
 {
   "name": "receipts",
-  "version": "0.1.0",
-  "description": "Claude says it's done. Receipts checks completion claims and explicit asks against the local Claude Code session log.",
+  "version": "0.2.0",
+  "description": "Claude says it's done. Receipts checks completion claims, active-vs-idle work time, and early stops against the local Claude Code session log.",
   "author": {
     "name": "Ryan Ding",
     "url": "https://github.com/RyanFDing"
@@ -9,9 +9,7 @@
   "repository": "https://github.com/RyanFDing/session-receipts",
   "license": "MIT",
   "keywords": ["claude-code", "verification", "receipts", "audit", "hooks", "agent-skills"],
-  "skills": ["./skills/receipts"],
   "hooks": [
-    "./hooks/hooks.json",
     "./hooks/band.json"
   ],
   "types": "./hooks/band/types.d.ts",
